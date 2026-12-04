@@ -44,7 +44,14 @@ async function refreshUsage(force) {
       body: JSON.stringify({ query, variables: { acct: CF_ACCOUNT, from: isoDay(start), to: isoDay(new Date()) } }),
     });
     const j = await r.json();
-    if (j.errors && j.errors.length) throw new Error(j.errors[0].message);
+    if (j.errors && j.errors.length) {
+      let why = j.errors[0].message;
+      try { // diagnose: is the token itself valid?
+        const v = await fetch('https://api.cloudflare.com/client/v4/user/tokens/verify', { headers: { Authorization: `Bearer ${CF_ANALYTICS}` } }).then((x) => x.json());
+        why += ` | token check: ${v.success ? 'token valid (' + (v.result && v.result.status) + ')' : 'token INVALID: ' + ((v.errors || [])[0] || {}).message}` + ` | token length ${CF_ANALYTICS.length}`;
+      } catch {}
+      throw new Error(why);
+    }
     const groups = j.data.viewer.accounts[0].callsTurnUsageAdaptiveGroups;
     const bytes = groups.reduce((a, g) => a + (g.sum.egressBytes || 0), 0);
     const prev = usage.gb;
