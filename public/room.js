@@ -334,13 +334,14 @@
   // Small circles don't need HD: keeps relay data low (well inside the free TURN allowance)
   function capBitrate(sender, isScreen) {
     if (!sender || !sender.track || sender.track.kind !== 'video') return sender;
-    const max = isScreen ? 2500000 : 350000;
+    const max = isScreen ? 8000000 : 350000; // movies need a high bitrate; WebRTC lowers it automatically on slow networks
     const apply = () => {
       try {
         const p = sender.getParameters();
         if (!p.encodings || !p.encodings.length) p.encodings = [{}];
         p.encodings[0].maxBitrate = max;
-        if (!isScreen) p.encodings[0].maxFramerate = 24;
+        p.encodings[0].maxFramerate = isScreen ? 30 : 24;
+        if (isScreen) { p.degradationPreference = 'balanced'; p.encodings[0].priority = 'high'; p.encodings[0].networkPriority = 'high'; }
         sender.setParameters(p).catch(() => {});
       } catch {}
     };
@@ -491,12 +492,12 @@
     if (!navigator.mediaDevices.getDisplayMedia) return toast('Screen sharing needs a desktop browser');
     let s;
     try {
-      s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30, width: { ideal: 1920 } }, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, selfBrowserSurface: 'exclude', systemAudio: 'include' });
+      s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30 }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, selfBrowserSurface: 'exclude', systemAudio: 'include' });
     } catch { return; }
     if (!inCall) await joinCall();
     screenStream = s;
     const vt = s.getVideoTracks()[0];
-    if (vt) vt.contentHint = 'detail';
+    if (vt) vt.contentHint = 'motion'; // smooth movie playback rather than crisp text
     send({ t: 'screen', on: true, streamId: s.id });
     screens.set(me, s.id);
     for (const p of peers.values()) p.screenSenders = s.getTracks().map((t) => capBitrate(p.pc.addTrack(t, s), true));
