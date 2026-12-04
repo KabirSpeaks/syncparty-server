@@ -327,9 +327,25 @@
     };
     peer.startedAt = Date.now();
     setTimeout(() => renderTile(id), 15000);
-    if (localStream) localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
-    if (screenStream) peer.screenSenders = screenStream.getTracks().map((t) => pc.addTrack(t, screenStream));
+    if (localStream) localStream.getTracks().forEach((t) => capBitrate(pc.addTrack(t, localStream), false));
+    if (screenStream) peer.screenSenders = screenStream.getTracks().map((t) => capBitrate(pc.addTrack(t, screenStream), true));
     renderTile(id);
+  }
+  // Small circles don't need HD: keeps relay data low (well inside the free TURN allowance)
+  function capBitrate(sender, isScreen) {
+    if (!sender || !sender.track || sender.track.kind !== 'video') return sender;
+    const max = isScreen ? 2500000 : 350000;
+    const apply = () => {
+      try {
+        const p = sender.getParameters();
+        if (!p.encodings || !p.encodings.length) p.encodings = [{}];
+        p.encodings[0].maxBitrate = max;
+        if (!isScreen) p.encodings[0].maxFramerate = 24;
+        sender.setParameters(p).catch(() => {});
+      } catch {}
+    };
+    apply(); setTimeout(apply, 3000);
+    return sender;
   }
   async function onSignal(from, { description, candidate }) {
     if (!peers.has(from)) addPeer(from);
@@ -450,7 +466,7 @@
       try {
         const s = await navigator.mediaDevices.getUserMedia(kind === 'audio' ? { audio: true } : { video: { width: 480, height: 480 } });
         track = s.getTracks()[0]; localStream.addTrack(track);
-        for (const p of peers.values()) p.pc.addTrack(track, localStream);
+        for (const p of peers.values()) capBitrate(p.pc.addTrack(track, localStream), false);
       } catch { toast(`Couldn't access your ${kind === 'audio' ? 'microphone' : 'camera'}`); return; }
     }
     if (track) track.enabled = on;
@@ -483,7 +499,7 @@
     if (vt) vt.contentHint = 'detail';
     send({ t: 'screen', on: true, streamId: s.id });
     screens.set(me, s.id);
-    for (const p of peers.values()) p.screenSenders = s.getTracks().map((t) => p.pc.addTrack(t, s));
+    for (const p of peers.values()) p.screenSenders = s.getTracks().map((t) => capBitrate(p.pc.addTrack(t, s), true));
     if (vt) vt.onended = () => stopScreen();
     if (player && player.isPlaying()) player.pause();
     if (!s.getAudioTracks().length) toast('Tip: pick a Chrome tab and tick "Share tab audio" so others hear it');
