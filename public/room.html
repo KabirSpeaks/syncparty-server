@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SyncParty room</title>
+<link rel="stylesheet" href="/static/room.css">
+</head>
+<body>
+<div id="app">
+  <header id="top">
+    <div class="brand">🍿 <b>SyncParty</b></div>
+    <div class="roominfo"><span id="roomName">Room</span> · <span id="userCount">1</span> watching</div>
+    <div class="spacer"></div>
+    <label class="hostonly" id="hostOnlyWrap" hidden><input type="checkbox" id="hostOnly"> Only I control playback</label>
+    <button class="ghost" id="inviteBtn">🔗 Copy invite link</button>
+  </header>
+
+  <main id="main">
+    <section id="stageWrap">
+      <div id="stage">
+        <div id="empty">
+          <div class="big">🎬</div>
+          <h2>What are we watching?</h2>
+          <p>Paste a YouTube or video link below, or <b>share your screen</b> to watch any website, tab or app together.</p>
+          <div class="emptyBtns"><button id="emptyShare" class="primary">🖥️ Share a website / screen</button></div>
+        </div>
+        <div id="playerHost"></div>
+        <video id="screenVideo" autoplay playsinline hidden></video>
+        <div id="screenLabel" hidden></div>
+        <div id="toast"></div>
+      </div>
+
+      <div id="dock">
+        <div class="dockRow">
+          <form id="mediaForm"><input id="mediaUrl" placeholder="Paste a YouTube, MP4 or .m3u8 link…" autocomplete="off"><button class="primary">Watch</button></form>
+          <div class="vols">
+            <label title="Movie / video volume"><span>🎬</span><input type="range" id="movieVol" min="0" max="100" value="100"></label>
+            <label title="Video call volume"><span>📞</span><input type="range" id="callVol" min="0" max="100" value="100"></label>
+          </div>
+        </div>
+        <div class="dockRow">
+          <div class="emojis" id="emojiBar"></div>
+          <div class="spacer"></div>
+          <div class="callctl">
+            <button id="joinCall" class="primary">📹 Join call</button>
+            <button id="micBtn" class="ctl" hidden title="Microphone">🎙️</button>
+            <button id="camBtn" class="ctl" hidden title="Camera">📷</button>
+            <button id="sizeBtn" class="ctl" hidden title="Bubble size">◯</button>
+            <button id="leaveCall" class="ctl danger" hidden title="Leave call">📞</button>
+            <button id="shareBtn" class="ctl" title="Share screen / any website">🖥️</button>
+            <button id="chatToggle" class="ctl" title="Show / hide chat">💬</button>
+            <button id="focusBtn" class="ctl" title="Fullscreen (hide chat)">⛶</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <aside id="side">
+      <div id="sideHead"><b>Chat</b><span class="spacer"></span><button id="hideChat" class="ghost" title="Hide chat">⟩</button></div>
+      <div id="messages"></div>
+      <div id="typing"></div>
+      <form id="chatForm"><input id="chatInput" placeholder="Say something…" maxlength="500" autocomplete="off"><button>➤</button></form>
+    </aside>
+  </main>
+</div>
+
+<!-- call-only view used inside the browser extension -->
+<div id="embedWrap" hidden>
+  <div id="embedBar">
+    <button id="eMic" title="Microphone">🎙️</button>
+    <button id="eCam" title="Camera">📷</button>
+    <label id="eVolWrap" title="Call volume">🔊<input type="range" id="eVol" min="0" max="100" value="100"></label>
+  </div>
+</div>
+
+<div id="tiles"></div>
+<div id="floaters"></div>
+
+<div id="profileModal" hidden>
+  <form id="profileForm" class="modal">
+    <h2>Join the room</h2>
+    <input id="nameInput" placeholder="Your name" maxlength="24" required>
+    <div id="avatarPick"></div>
+    <button class="primary wide" type="submit">Enter room</button>
+  </form>
+</div>
+
+<script src="/static/effects.js"></script>
+<script src="/static/room.js"></script>
+</body>
+</html>

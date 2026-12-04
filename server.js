@@ -1,0 +1,269 @@
+// SyncParty server — rooms, playback sync, chat, emoji reactions,
+// WebRTC signaling for video calls & screen share, and the web room app.
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { WebSocketServer } = require('ws');
+
+const PORT = process.env.PORT || 8080;
+const PUBLIC = path.join(__dirname, 'public');
+
+// STUN works for most home networks. For strict/corporate NATs add a TURN server
+// via env vars (e.g. from metered.ca or your own coturn).
+const ICE_SERVERS = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
+if (process.env.TURN_URL) {
+  ICE_SERVERS.push({ urls: process.env.TURN_URL.split(','), username: process.env.TURN_USER, credential: process.env.TURN_PASS });
+}
+
+const rooms = new Map();
+const now = () => Date.now();
+const newId = (n = 8) => crypto.randomBytes(n).toString('base64url').replace(/[-_]/g, 'x').slice(0, n);
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function makeRoom({ url = '', hostOnly = false, kind = 'web' } = {}) {
+  let id;
+  do { id = newId(8); } while (rooms.has(id));
+  const room = {
+    id, kind, url: String(url), hostOnly: !!hostOnly, hostId: null,
+    state: { playing: false, time: 0, at: now(), by: null },
+    clients: new Map(), history: [], emptySince: now(), screens: new Map(),
+  };
+  rooms.set(id, room);
+  return room;
+}
+
+const pub = (c, room) => ({ id: c.id, name: c.name, avatar: c.avatar, host: c.id === room.hostId, inCall: c.inCall, callOnly: c.callOnly, owner: c.owner || null });
+const userList = (room) => [...room.clients.values()].map((c) => pub(c, room));
+
+function send(ws, msg) { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ ...msg, now: now() })); }
+function broadcast(room, msg, exceptWs) { for (const c of room.clients.values()) if (c.ws !== exceptWs) send(c.ws, msg); }
+function pushHistory(room, msg) { room.history.push(msg); if (room.history.length > 100) room.history.shift(); }
+function system(room, text) { const m = { t: 'system', text, ts: now() }; pushHistory(room, m); broadcast(room, m); }
+const users = (room) => broadcast(room, { t: 'users', users: userList(room), hostId: room.hostId });
+
+function joinRoom(client, room) {
+  client.room = room;
+  room.clients.set(client.id, client);
+  room.emptySince = null;
+  if (!room.hostId && !client.callOnly) room.hostId = client.id;
+  send(client.ws, {
+    t: 'joined', room: room.id, kind: room.kind, you: client.id, hostId: room.hostId, hostOnly: room.hostOnly,
+    url: room.url, state: room.state, users: userList(room), history: room.history, iceServers: ICE_SERVERS,
+    screens: [...room.screens.entries()].map(([from, streamId]) => ({ from, streamId })),
+  });
+  if (!client.callOnly) system(room, `${client.name} joined the party`);
+  users(room);
+}
+
+function leaveCall(client) {
+  const room = client.room;
+  if (!room || !client.inCall) return;
+  client.inCall = false;
+  room.screens.delete(client.id);
+  for (const c of room.clients.values()) if (c.inCall) send(c.ws, { t: 'call-gone', id: client.id });
+}
+
+function leaveRoom(client) {
+  const room = client.room;
+  if (!room) return;
+  leaveCall(client);
+  room.clients.delete(client.id);
+  client.room = null;
+  if (room.hostId === client.id) {
+    const next = [...room.clients.values()].find((c) => !c.callOnly);
+    room.hostId = next ? next.id : null;
+  }
+  if (room.clients.size === 0) { room.emptySince = now(); return; }
+  if (!client.callOnly) system(room, `${client.name} left the party`);
+  users(room);
+}
+
+setInterval(() => {
+  for (const [id, r] of rooms) if (r.emptySince && now() - r.emptySince > 60 * 60e3) rooms.delete(id);
+}, 60e3);
+
+// ---------------- HTTP ----------------
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
+function serveFile(res, file, status = 200) {
+  fs.readFile(path.join(PUBLIC, file), (err, buf) => {
+    if (err) { res.writeHead(404); return res.end('Not found'); }
+    res.writeHead(status, { 'content-type': MIME[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-cache' });
+    res.end(buf);
+  });
+}
+const page = (title, body) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0d0d12;color:#eee;font:16px system-ui,sans-serif}.card{max-width:460px;padding:32px;border-radius:18px;background:#181822;text-align:center}
+h1{margin:6px 0 8px;font-size:26px}.logo{font-size:44px}p{color:#aab;line-height:1.5}a.btn{display:inline-block;margin-top:12px;padding:12px 22px;border-radius:10px;background:#7c5cff;color:#fff;text-decoration:none;font-weight:600}</style></head><body><div class="card">${body}</div></body></html>`;
+
+const server = http.createServer((req, res) => {
+  const u = new URL(req.url, 'http://x');
+  const p = u.pathname;
+
+  if (p === '/' ) return serveFile(res, 'index.html');
+  if (p === '/health') { res.writeHead(200); return res.end('ok'); }
+  if (p === '/new') {
+    const r = makeRoom({ kind: 'web' });
+    res.writeHead(302, { location: `/r/${r.id}` });
+    return res.end();
+  }
+  let m = p.match(/^\/r\/(\w{4,32})$/);
+  if (m) return rooms.has(m[1]) ? serveFile(res, 'room.html') :
+    (res.writeHead(404, { 'content-type': 'text/html; charset=utf-8' }), res.end(page('Room not found', `<div class="logo">🛋️</div><h1>Room not found</h1><p>This room has closed.</p><a class="btn" href="/new">Create a new room</a>`)));
+  m = p.match(/^\/static\/([\w.-]+)$/);
+  if (m) return serveFile(res, m[1]);
+
+  // Invite link for extension parties: sends friends to the same video page.
+  m = p.match(/^\/join\/(\w{4,32})$/);
+  if (m) {
+    const room = rooms.get(m[1]);
+    res.writeHead(room ? 200 : 404, { 'content-type': 'text/html; charset=utf-8' });
+    if (!room) return res.end(page('Party not found', `<div class="logo">🎬</div><h1>Party not found</h1><p>This party has ended or the link is wrong.</p>`));
+    if (room.kind === 'web' || !room.url) { res.writeHead(302, { location: `/r/${room.id}` }); return res.end(); }
+    let target;
+    try { target = new URL(room.url); target.searchParams.set('syncparty', room.id); } catch { return res.end('Bad party URL'); }
+    const href = target.toString();
+    return res.end(page('Join SyncParty', `<div class="logo">🍿</div><h1>You're invited to a watch party</h1>
+<p>Install the <b>SyncParty</b> extension and sign in to the site, then press join.</p>
+<a class="btn" href="${esc(href)}">Join the party</a><p style="font-size:13px">Redirecting in 3 seconds…</p>
+<script>setTimeout(()=>location.href=${JSON.stringify(href)},3000)</script>`));
+  }
+  res.writeHead(404); res.end('Not found');
+});
+
+// ---------------- WebSocket ----------------
+const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
+
+wss.on('connection', (ws) => {
+  const client = { id: newId(10), ws, name: 'Guest', avatar: '🙂', room: null, lastChat: 0, inCall: false, callOnly: false };
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+
+  ws.on('message', (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return; }
+    const room = client.room;
+    const setProfile = () => {
+      client.name = String(msg.name || 'Guest').slice(0, 24);
+      client.avatar = String(msg.avatar || '🙂').slice(0, 8);
+      client.callOnly = !!msg.callOnly;
+      client.owner = msg.owner ? String(msg.owner).slice(0, 16) : null; // links a call window to its extension user
+    };
+
+    switch (msg.t) {
+      case 'ping': return send(ws, { t: 'pong' });
+
+      case 'create': {
+        if (room) leaveRoom(client);
+        setProfile();
+        const r = makeRoom({ url: msg.url, hostOnly: msg.hostOnly, kind: msg.kind === 'web' ? 'web' : 'ext' });
+        if (msg.state) r.state = { playing: !!msg.state.playing, time: +msg.state.time || 0, at: now(), by: client.id };
+        return joinRoom(client, r);
+      }
+      case 'join': {
+        const r = rooms.get(String(msg.room || ''));
+        if (!r) return send(ws, { t: 'error', code: 'no_room', msg: 'That party no longer exists.' });
+        if (room) leaveRoom(client);
+        setProfile();
+        return joinRoom(client, r);
+      }
+      case 'leave': return leaveRoom(client);
+
+      case 'profile': {
+        client.name = String(msg.name || client.name).slice(0, 24);
+        client.avatar = String(msg.avatar || client.avatar).slice(0, 8);
+        if (room) users(room);
+        return;
+      }
+
+      // ---- playback sync ----
+      case 'state': {
+        if (!room) return;
+        if (room.hostOnly && client.id !== room.hostId) return send(ws, { t: 'state', ...room.state, rejected: true });
+        const prev = room.state;
+        room.state = { playing: !!msg.playing, time: Math.max(0, +msg.time || 0), at: now(), by: client.id };
+        broadcast(room, { t: 'state', ...room.state, name: client.name }, ws);
+        if (msg.reason === 'seek') system(room, `${client.name} jumped to ${fmt(room.state.time)}`);
+        else if (prev.playing !== room.state.playing) system(room, `${client.name} ${room.state.playing ? 'played' : 'paused'} the video`);
+        return;
+      }
+      case 'media': { // web room: change what everyone watches / host changed episode
+        if (!room) return;
+        if (room.hostOnly && client.id !== room.hostId) return;
+        room.url = String(msg.url || '').slice(0, 2000);
+        room.state = { playing: false, time: 0, at: now(), by: client.id };
+        broadcast(room, { t: 'media', url: room.url, state: room.state, name: client.name }, ws);
+        system(room, room.url ? `${client.name} changed the video` : `${client.name} cleared the video`);
+        return;
+      }
+      case 'hostOnly': {
+        if (!room || client.id !== room.hostId) return;
+        room.hostOnly = !!msg.on;
+        broadcast(room, { t: 'hostOnly', on: room.hostOnly });
+        system(room, room.hostOnly ? 'Only the host can control playback now' : 'Everyone can control playback now');
+        return;
+      }
+
+      // ---- chat & reactions ----
+      case 'chat': {
+        if (!room) return;
+        const text = String(msg.text || '').trim().slice(0, 500);
+        if (!text || now() - client.lastChat < 250) return;
+        client.lastChat = now();
+        const out = { t: 'chat', id: newId(6), user: { id: client.id, name: client.name, avatar: client.avatar }, text, ts: now() };
+        pushHistory(room, out);
+        return broadcast(room, out);
+      }
+      case 'react': {
+        if (!room || now() - (client.lastReact || 0) < 200) return;
+        client.lastReact = now();
+        const emoji = String(msg.emoji || '').slice(0, 8);
+        if (emoji) broadcast(room, { t: 'react', emoji, x: Math.random(), user: { id: client.id, name: client.name } });
+        return;
+      }
+      case 'typing': { if (room) broadcast(room, { t: 'typing', user: { id: client.id, name: client.name } }, ws); return; }
+
+      // ---- video call signaling (mesh WebRTC) ----
+      case 'call-join': {
+        if (!room || client.inCall) return;
+        client.inCall = true;
+        const peers = [...room.clients.values()].filter((c) => c.inCall && c !== client).map((c) => pub(c, room));
+        send(ws, { t: 'call-peers', peers });
+        for (const c of room.clients.values()) if (c.inCall && c !== client) send(c.ws, { t: 'call-peer', peer: pub(client, room) });
+        users(room);
+        return;
+      }
+      case 'call-leave': { leaveCall(client); if (room) users(room); return; }
+      case 'rtc': {
+        if (!room) return;
+        const target = room.clients.get(String(msg.to));
+        if (target && target.inCall && client.inCall) send(target.ws, { t: 'rtc', from: client.id, data: msg.data });
+        return;
+      }
+      case 'screen': {
+        if (!room || !client.inCall) return;
+        if (msg.on) room.screens.set(client.id, String(msg.streamId)); else room.screens.delete(client.id);
+        broadcast(room, { t: 'screen', from: client.id, name: client.name, on: !!msg.on, streamId: msg.streamId }, ws);
+        if (msg.on) system(room, `${client.name} is sharing their screen`);
+        return;
+      }
+      case 'media-state': { // mic/cam on-off indicators
+        if (room) broadcast(room, { t: 'media-state', from: client.id, mic: !!msg.mic, cam: !!msg.cam }, ws);
+        return;
+      }
+    }
+  });
+
+  ws.on('close', () => leaveRoom(client));
+});
+
+function fmt(s) {
+  s = Math.floor(s); const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(ss).padStart(2, '0');
+}
+
+setInterval(() => {
+  for (const ws of wss.clients) { if (!ws.isAlive) { ws.terminate(); continue; } ws.isAlive = false; ws.ping(); }
+}, 30e3);
+
+server.listen(PORT, () => console.log(`SyncParty server on http://localhost:${PORT}`));
