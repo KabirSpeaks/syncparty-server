@@ -9,11 +9,33 @@ const { WebSocketServer } = require('ws');
 const PORT = process.env.PORT || 8080;
 const PUBLIC = path.join(__dirname, 'public');
 
-// STUN works for most home networks. For strict/corporate NATs add a TURN server
-// via env vars (e.g. from metered.ca or your own coturn).
-const ICE_SERVERS = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
-if (process.env.TURN_URL) {
-  ICE_SERVERS.push({ urls: process.env.TURN_URL.split(','), username: process.env.TURN_USER, credential: process.env.TURN_PASS });
+// STUN finds direct routes; TURN relays video when networks block direct connections
+// (very common between countries / mobile ISPs). Cloudflare TURN: free 1,000 GB/month.
+//   CF_TURN_KEY_ID + CF_TURN_API_TOKEN  -> short-lived Cloudflare credentials (recommended)
+//   TURN_URL + TURN_USER + TURN_PASS    -> any other TURN server
+const STUN = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
+const STATIC_TURN = process.env.TURN_URL ? [{ urls: process.env.TURN_URL.split(','), username: process.env.TURN_USER, credential: process.env.TURN_PASS }] : [];
+const CF_ID = (process.env.CF_TURN_KEY_ID || '').trim(), CF_TOKEN = (process.env.CF_TURN_API_TOKEN || '').trim();
+let cfCache = { servers: null, until: 0, error: null };
+async function getIceServers() {
+  if (!CF_ID || !CF_TOKEN) return [...STUN, ...STATIC_TURN];
+  if (cfCache.servers && Date.now() < cfCache.until) return cfCache.servers;
+  try {
+    const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${CF_ID}/credentials/generate-ice-servers`, {
+      method: 'POST', headers: { Authorization: `Bearer ${CF_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ ttl: 86400 }),
+    });
+    if (!r.ok) throw new Error('Cloudflare TURN HTTP ' + r.status);
+    const j = await r.json();
+    const list = (Array.isArray(j.iceServers) ? j.iceServers : [j.iceServers]).map((s) => ({
+      ...s, urls: (Array.isArray(s.urls) ? s.urls : [s.urls]).filter((u) => !/:53(\?|$)/.test(u)), // port 53 is often blocked
+    }));
+    cfCache = { servers: [...STUN, ...list, ...STATIC_TURN], until: Date.now() + 12 * 3600e3, error: null };
+    return cfCache.servers;
+  } catch (e) {
+    console.error('TURN credentials failed:', e.message);
+    cfCache.error = e.message;
+    return [...STUN, ...STATIC_TURN];
+  }
 }
 
 const rooms = new Map();
@@ -42,14 +64,16 @@ function pushHistory(room, msg) { room.history.push(msg); if (room.history.lengt
 function system(room, text) { const m = { t: 'system', text, ts: now() }; pushHistory(room, m); broadcast(room, m); }
 const users = (room) => broadcast(room, { t: 'users', users: userList(room), hostId: room.hostId });
 
-function joinRoom(client, room) {
+async function joinRoom(client, room) {
   client.room = room;
   room.clients.set(client.id, client);
   room.emptySince = null;
   if (!room.hostId && !client.callOnly) room.hostId = client.id;
+  const iceServers = await getIceServers();
+  if (client.room !== room) return;
   send(client.ws, {
     t: 'joined', room: room.id, kind: room.kind, you: client.id, hostId: room.hostId, hostOnly: room.hostOnly,
-    url: room.url, state: room.state, users: userList(room), history: room.history, iceServers: ICE_SERVERS,
+    url: room.url, state: room.state, users: userList(room), history: room.history, iceServers,
     screens: [...room.screens.entries()].map(([from, streamId]) => ({ from, streamId })),
   });
   if (!client.callOnly) system(room, `${client.name} joined the party`);
@@ -102,6 +126,13 @@ const server = http.createServer((req, res) => {
 
   if (p === '/' ) return serveFile(res, 'index.html');
   if (p === '/health') { res.writeHead(200); return res.end('ok'); }
+  if (p === '/turn-status') {
+    return getIceServers().then((list) => {
+      const relay = list.some((s) => [].concat(s.urls).some((u) => /^turns?:/.test(u)));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ relayConfigured: relay, cloudflareKeySet: !!(CF_ID && CF_TOKEN), error: cfCache.error }));
+    });
+  }
   if (p === '/new') {
     const r = makeRoom({ kind: 'web' });
     res.writeHead(302, { location: `/r/${r.id}` });

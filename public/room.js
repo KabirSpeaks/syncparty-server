@@ -321,7 +321,12 @@
       stream.onremovetrack = () => { if (!stream.getTracks().length) { peer.streams.delete(stream.id); refreshScreen(); renderTile(id); } };
       renderTile(id); refreshScreen();
     };
-    pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') pc.restartIce(); };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed') { pc.restartIce(); console.warn('[SyncParty] connection to', id, 'failed'); }
+      renderTile(id);
+    };
+    peer.startedAt = Date.now();
+    setTimeout(() => renderTile(id), 15000);
     if (localStream) localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
     if (screenStream) peer.screenSenders = screenStream.getTracks().map((t) => pc.addTrack(t, screenStream));
     renderTile(id);
@@ -396,7 +401,7 @@
     let t = document.querySelector(`.tile[data-id="${id}"]`);
     if (!t) {
       t = document.createElement('div'); t.className = 'tile' + (id === me ? ' self' : ''); t.dataset.id = id;
-      t.innerHTML = '<div class="circ"><video autoplay playsinline></video><div class="ph"></div><div class="muted"></div></div><div class="nm"></div>';
+      t.innerHTML = '<div class="circ"><video autoplay playsinline></video><div class="ph"></div><div class="st"></div><div class="muted"></div></div><div class="nm"></div>';
       if (id === me) $('tiles').prepend(t); else $('tiles').appendChild(t);
       makeDraggable(t); place(t); postSize();
     }
@@ -412,6 +417,16 @@
     t.querySelector('.ph').textContent = u.avatar || (id === me ? profile.avatar : '🙂');
     t.querySelector('.nm').textContent = id === me ? 'You' : (u.name || 'Guest');
     t.querySelector('.muted').textContent = media.mic === false ? '🔇' : '';
+    // connection status
+    let st = '';
+    const peer = peers.get(id);
+    if (peer) {
+      const cs = peer.pc.connectionState;
+      if (cs === 'failed' || (cs !== 'connected' && Date.now() - peer.startedAt > 15000)) st = "Can't connect";
+      else if (cs !== 'connected') st = 'Connecting…';
+    }
+    t.querySelector('.st').textContent = st;
+    t.classList.toggle('bad', st === "Can't connect");
   }
 
   let audioCtx;
