@@ -17,19 +17,70 @@ const STUN = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:
 const STATIC_TURN = process.env.TURN_URL ? [{ urls: process.env.TURN_URL.split(','), username: process.env.TURN_USER, credential: process.env.TURN_PASS }] : [];
 const CF_ID = (process.env.CF_TURN_KEY_ID || '').trim(), CF_TOKEN = (process.env.CF_TURN_API_TOKEN || '').trim();
 let cfCache = { servers: null, until: 0, error: null };
+
+// ---- Free-tier guard: never let relay usage reach Cloudflare's paid zone ----
+// Reads this billing period's TURN egress from Cloudflare analytics. At WARN_GB everyone
+// sees a warning; at STOP_GB the relay is switched off until the next billing period.
+const CF_ACCOUNT = (process.env.CF_ACCOUNT_ID || '').trim();
+const CF_ANALYTICS = (process.env.CF_ANALYTICS_TOKEN || '').trim();
+const BILLING_DAY = Math.min(28, Math.max(1, +process.env.CF_BILLING_DAY || 1));
+const WARN_GB = +process.env.WARN_GB || 700, STOP_GB = +process.env.STOP_GB || 850;
+let usage = { gb: null, checkedAt: 0, periodStart: null, error: null };
+function periodStart(d = new Date()) {
+  let y = d.getUTCFullYear(), m = d.getUTCMonth();
+  if (d.getUTCDate() < BILLING_DAY) { m -= 1; if (m < 0) { m = 11; y -= 1; } }
+  return new Date(Date.UTC(y, m, BILLING_DAY));
+}
+const isoDay = (d) => d.toISOString().slice(0, 10);
+async function refreshUsage(force) {
+  if (!CF_ACCOUNT || !CF_ANALYTICS) return usage;
+  if (!force && Date.now() - usage.checkedAt < 5 * 60e3) return usage;
+  const start = periodStart();
+  const query = `query($acct: string!, $from: Date!, $to: Date!) { viewer { accounts(filter: { accountTag: $acct }) {
+      callsTurnUsageAdaptiveGroups(filter: { date_geq: $from, date_leq: $to }, limit: 1) { sum { egressBytes } } } } }`;
+  try {
+    const r = await fetch('https://api.cloudflare.com/client/v4/graphql', {
+      method: 'POST', headers: { Authorization: `Bearer ${CF_ANALYTICS}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, variables: { acct: CF_ACCOUNT, from: isoDay(start), to: isoDay(new Date()) } }),
+    });
+    const j = await r.json();
+    if (j.errors && j.errors.length) throw new Error(j.errors[0].message);
+    const groups = j.data.viewer.accounts[0].callsTurnUsageAdaptiveGroups;
+    const bytes = groups.reduce((a, g) => a + (g.sum.egressBytes || 0), 0);
+    const prev = usage.gb;
+    usage = { gb: bytes / 1e9, checkedAt: Date.now(), periodStart: isoDay(start), error: null };
+    if (usage.gb >= STOP_GB && (prev === null || prev < STOP_GB)) { cfCache.until = 0; announce(); }
+    else if (usage.gb >= WARN_GB && (prev === null || prev < WARN_GB)) announce();
+  } catch (e) { usage.error = e.message; usage.checkedAt = Date.now(); console.error('usage check failed:', e.message); }
+  return usage;
+}
+const relayBlocked = () => usage.gb !== null && usage.gb >= STOP_GB;
+function usageNotice() {
+  if (usage.gb === null) return null;
+  const gb = Math.round(usage.gb);
+  if (usage.gb >= STOP_GB) return `⚠️ Video-call relay switched off: ${gb} GB used this month (limit ${STOP_GB} GB) so Cloudflare never charges you. It turns back on automatically next billing period. Calls may not connect on some networks until then.`;
+  if (usage.gb >= WARN_GB) return `⚠️ Heads-up: video-call relay has used ${gb} GB of the free 1,000 GB this month. It will switch off at ${STOP_GB} GB so you are never charged. Tip: Netflix/Prime via the extension uses far less than screen sharing.`;
+  return null;
+}
+function announce() { const n = usageNotice(); if (n) for (const room of rooms.values()) if (room.clients.size) system(room, n); }
+setInterval(() => refreshUsage(), 10 * 60e3).unref?.();
+refreshUsage();
+
 async function getIceServers() {
   if (!CF_ID || !CF_TOKEN) return [...STUN, ...STATIC_TURN];
+  await refreshUsage();
+  if (relayBlocked()) return [...STUN];
   if (cfCache.servers && Date.now() < cfCache.until) return cfCache.servers;
   try {
     const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${CF_ID}/credentials/generate-ice-servers`, {
-      method: 'POST', headers: { Authorization: `Bearer ${CF_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ ttl: 86400 }),
+      method: 'POST', headers: { Authorization: `Bearer ${CF_TOKEN}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ ttl: 4 * 3600 }),
     });
     if (!r.ok) throw new Error('Cloudflare TURN HTTP ' + r.status);
     const j = await r.json();
     const list = (Array.isArray(j.iceServers) ? j.iceServers : [j.iceServers]).map((s) => ({
       ...s, urls: (Array.isArray(s.urls) ? s.urls : [s.urls]).filter((u) => !/:53(\?|$)/.test(u)), // port 53 is often blocked
     }));
-    cfCache = { servers: [...STUN, ...list, ...STATIC_TURN], until: Date.now() + 12 * 3600e3, error: null };
+    cfCache = { servers: [...STUN, ...list, ...STATIC_TURN], until: Date.now() + 2 * 3600e3, error: null };
     return cfCache.servers;
   } catch (e) {
     console.error('TURN credentials failed:', e.message);
@@ -77,6 +128,8 @@ async function joinRoom(client, room) {
     screens: [...room.screens.entries()].map(([from, streamId]) => ({ from, streamId })),
   });
   if (!client.callOnly) system(room, `${client.name} joined the party`);
+  const notice = usageNotice();
+  if (notice && !client.callOnly) send(client.ws, { t: 'system', text: notice, ts: now() });
   users(room);
 }
 
@@ -127,10 +180,12 @@ const server = http.createServer((req, res) => {
   if (p === '/' ) return serveFile(res, 'index.html');
   if (p === '/health') { res.writeHead(200); return res.end('ok'); }
   if (p === '/turn-status') {
-    return getIceServers().then((list) => {
+    return refreshUsage(true).then(getIceServers).then((list) => {
       const relay = list.some((s) => [].concat(s.urls).some((u) => /^turns?:/.test(u)));
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ relayConfigured: relay, cloudflareKeySet: !!(CF_ID && CF_TOKEN), error: cfCache.error }));
+      res.end(JSON.stringify({ relayConfigured: relay, cloudflareKeySet: !!(CF_ID && CF_TOKEN), error: cfCache.error,
+        usageGuard: !!(CF_ACCOUNT && CF_ANALYTICS), usedGB: usage.gb === null ? null : +usage.gb.toFixed(3), periodStart: usage.periodStart,
+        warnAtGB: WARN_GB, stopAtGB: STOP_GB, relayBlocked: relayBlocked(), usageError: usage.error }));
     });
   }
   if (p === '/new') {
