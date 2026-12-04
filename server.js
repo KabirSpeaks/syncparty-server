@@ -15,14 +15,16 @@ const PUBLIC = path.join(__dirname, 'public');
 //   TURN_URL + TURN_USER + TURN_PASS    -> any other TURN server
 const STUN = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
 const STATIC_TURN = process.env.TURN_URL ? [{ urls: process.env.TURN_URL.split(','), username: process.env.TURN_USER, credential: process.env.TURN_PASS }] : [];
-const CF_ID = (process.env.CF_TURN_KEY_ID || '').trim(), CF_TOKEN = (process.env.CF_TURN_API_TOKEN || '').trim();
+const CF_ID = (process.env.CF_TURN_KEY_ID || '').trim(), CF_TOKEN = String(process.env.CF_TURN_API_TOKEN || '').replace(/[^A-Za-z0-9_\-.]/g, '');
 let cfCache = { servers: null, until: 0, error: null };
 
 // ---- Free-tier guard: never let relay usage reach Cloudflare's paid zone ----
 // Reads this billing period's TURN egress from Cloudflare analytics. At WARN_GB everyone
 // sees a warning; at STOP_GB the relay is switched off until the next billing period.
 const CF_ACCOUNT = (process.env.CF_ACCOUNT_ID || '').trim();
-const CF_ANALYTICS = (process.env.CF_ANALYTICS_TOKEN || '').trim();
+// keep only characters a Cloudflare token can contain (drops stray spaces, quotes, line breaks from pasting)
+const cleanTok = (v) => String(v || '').replace(/^\s*bearer\s+/i, '').replace(/[^A-Za-z0-9_\-.]/g, '');
+const CF_ANALYTICS = cleanTok(process.env.CF_ANALYTICS_TOKEN);
 const BILLING_DAY = Math.min(28, Math.max(1, +process.env.CF_BILLING_DAY || 1));
 const WARN_GB = +process.env.WARN_GB || 700, STOP_GB = +process.env.STOP_GB || 850;
 let usage = { gb: null, checkedAt: 0, periodStart: null, error: null };
