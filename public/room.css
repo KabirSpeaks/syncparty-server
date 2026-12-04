@@ -113,3 +113,6 @@ body.embed #tiles{order:1}
   #side{width:100%;height:40vh;border-left:0;border-top:1px solid var(--line)}
   :root{--bub:90px}
 }
+
+.ctl.qual{font-size:12px;font-weight:700;min-width:54px}
+.sys.data{color:#c9b8ff;font-style:normal;background:#ffffff0a;border-radius:8px;padding:6px 8px}

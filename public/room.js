@@ -7,6 +7,11 @@
   const EMBED = Q.has('embed');
   const AVATARS = ['🍿', '😎', '🐱', '🐶', '🦊', '🐼', '🐸', '🦄', '👻', '🤖', '👽', '🐵', '🐯', '🐨', '🌸', '⭐'];
   const SIZES = [90, 130, 180];
+  const QUALITY = [ // screen-share levels: lower = less Cloudflare relay data
+    { label: 'HD', bps: 8000000, h: 1080, gbh: '≈3.5 GB/hour' },
+    { label: 'SD', bps: 3000000, h: 720, gbh: '≈1.3 GB/hour' },
+    { label: 'Saver', bps: 1200000, h: 480, gbh: '≈0.5 GB/hour' },
+  ];
   const FX = window.SyncPartyFX;
   const store = { get: (k, d) => { try { const v = localStorage.getItem('sp_' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
                   set: (k, v) => { try { localStorage.setItem('sp_' + k, JSON.stringify(v)); } catch {} } };
@@ -16,6 +21,7 @@
   let profile = { name: Q.get('name') || store.get('name', ''), avatar: Q.get('avatar') || store.get('avatar', '🍿') };
   let movieVol = store.get('movieVol', 100), callVol = store.get('callVol', 100);
   let bubIdx = store.get('bub', 1);
+  let qIdx = store.get('quality', 0);
 
   if (EMBED) {
     document.documentElement.classList.add('embed'); document.body.classList.add('embed');
@@ -105,7 +111,7 @@
     const box = $('messages');
     const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
     const el = document.createElement('div');
-    if (m.t === 'system') { el.className = 'sys'; el.textContent = m.text; }
+    if (m.t === 'system') { el.className = 'sys' + (/^(📊|⚠️|📶)/.test(m.text) ? ' data' : ''); el.textContent = m.text; }
     else {
       el.className = 'msg';
       el.innerHTML = '<div class="av"></div><div><div class="nm"></div><div class="tx"></div></div>';
@@ -334,7 +340,7 @@
   // Small circles don't need HD: keeps relay data low (well inside the free TURN allowance)
   function capBitrate(sender, isScreen) {
     if (!sender || !sender.track || sender.track.kind !== 'video') return sender;
-    const max = isScreen ? 8000000 : 350000; // movies need a high bitrate; WebRTC lowers it automatically on slow networks
+    const max = isScreen ? QUALITY[qIdx].bps : 350000; // WebRTC also lowers it automatically on slow networks
     const apply = () => {
       try {
         const p = sender.getParameters();
@@ -492,7 +498,7 @@
     if (!navigator.mediaDevices.getDisplayMedia) return toast('Screen sharing needs a desktop browser');
     let s;
     try {
-      s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30 }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, selfBrowserSurface: 'exclude', systemAudio: 'include' });
+      s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30 }, height: { ideal: QUALITY[qIdx].h } }, audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, selfBrowserSurface: 'exclude', systemAudio: 'include' });
     } catch { return; }
     if (!inCall) await joinCall();
     screenStream = s;
@@ -532,6 +538,47 @@
     $('empty').hidden = !!stream || !!player;
     if (!stream && screens.size && !inCall) { $('empty').hidden = false; $('empty').querySelector('p').textContent = 'Someone is sharing their screen — join the call to see it.'; }
   }
+
+  // ---------------- data usage ----------------
+  // Live count of what THIS browser moved through the Cloudflare relay in this session
+  let relayBytes = 0, directBytes = 0;
+  const lastBytes = new Map();
+  setInterval(async () => {
+    for (const [id, p] of peers) {
+      try {
+        const stats = await p.pc.getStats();
+        let pair = null; const cands = {};
+        stats.forEach((r) => {
+          if (r.type === 'transport' && r.selectedCandidatePairId) pair = stats.get(r.selectedCandidatePairId);
+          if (r.type === 'local-candidate' || r.type === 'remote-candidate') cands[r.id] = r;
+        });
+        if (!pair) stats.forEach((r) => { if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') pair = r; });
+        if (!pair) continue;
+        const total = (pair.bytesReceived || 0) + (pair.bytesSent || 0);
+        const prev = lastBytes.get(id + pair.id) || 0;
+        const delta = Math.max(0, total - prev); lastBytes.set(id + pair.id, total);
+        const relayed = [cands[pair.localCandidateId], cands[pair.remoteCandidateId]].some((c) => c && c.candidateType === 'relay');
+        if (relayed) relayBytes += delta; else directBytes += delta;
+      } catch {}
+    }
+  }, 5000);
+  const mb = (b) => b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : Math.round(b / 1e6) + ' MB';
+  function sessionLine() {
+    return `📶 This session (your browser): ${mb(relayBytes)} through the relay` + (directBytes > 1e6 ? `, ${mb(directBytes)} direct (free)` : '') +
+      ` · screen-share quality: ${QUALITY[qIdx].label} (${QUALITY[qIdx].gbh})`;
+  }
+  $('dataBtn').onclick = () => { send({ t: 'usage' }); renderMsg({ t: 'system', text: sessionLine() }); };
+  function applyQuality() {
+    $('qualBtn').textContent = QUALITY[qIdx].label;
+    $('qualBtn').title = `Screen-share quality: ${QUALITY[qIdx].label} (${QUALITY[qIdx].gbh}). Click to change.`;
+    for (const p of peers.values()) p.screenSenders.forEach((snd) => capBitrate(snd, true));
+    if (screenStream) { const vt = screenStream.getVideoTracks()[0]; if (vt) vt.applyConstraints({ height: { ideal: QUALITY[qIdx].h }, frameRate: { ideal: 30 } }).catch(() => {}); }
+  }
+  $('qualBtn').onclick = () => {
+    qIdx = (qIdx + 1) % QUALITY.length; store.set('quality', qIdx); applyQuality();
+    toast(`Screen-share quality: ${QUALITY[qIdx].label} — ${QUALITY[qIdx].gbh}`);
+  };
+  applyQuality();
 
   // ---------------- embed <-> extension messaging ----------------
   function postSize() {

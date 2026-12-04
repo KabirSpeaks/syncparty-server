@@ -62,6 +62,24 @@ function usageNotice() {
   if (usage.gb >= WARN_GB) return `⚠️ Heads-up: video-call relay has used ${gb} GB of the free 1,000 GB this month. It will switch off at ${STOP_GB} GB so you are never charged. Tip: Netflix/Prime via the extension uses far less than screen sharing.`;
   return null;
 }
+function usageReport() {
+  if (!CF_ID || !CF_TOKEN) return '📊 Relay data: relay not configured.';
+  if (!CF_ACCOUNT || !CF_ANALYTICS) return '📊 Data tracking is not switched on yet (the usage-reader key is missing on the server).';
+  if (usage.gb === null) return '📊 Data usage: could not read it from Cloudflare yet' + (usage.error ? ` (${usage.error})` : '') + '.';
+  const gb = usage.gb, fmt = gb < 1 ? `${Math.round(gb * 1000)} MB` : `${gb.toFixed(2)} GB`;
+  const pct = Math.min(100, (gb / 1000) * 100);
+  const bar = '▓'.repeat(Math.round(pct / 10)) + '░'.repeat(10 - Math.round(pct / 10));
+  const since = new Date(usage.periodStart + 'T00:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+  return `📊 Relay data since ${since}: ${fmt} of 1,000 GB free ${bar} ${pct.toFixed(1)}% · auto-off at ${STOP_GB} GB` + (relayBlocked() ? ' · RELAY OFF' : '');
+}
+// While people are in a call, post the usage to the chat every 30 minutes
+setInterval(async () => {
+  const active = [...rooms.values()].filter((r) => [...r.clients.values()].some((c) => c.inCall));
+  if (!active.length || !CF_ACCOUNT || !CF_ANALYTICS) return;
+  await refreshUsage(true);
+  for (const r of active) system(r, usageReport());
+}, 30 * 60e3).unref?.();
+
 function announce() { const n = usageNotice(); if (n) for (const room of rooms.values()) if (room.clients.size) system(room, n); }
 setInterval(() => refreshUsage(), 10 * 60e3).unref?.();
 refreshUsage();
@@ -291,9 +309,13 @@ wss.on('connection', (ws) => {
       }
 
       // ---- chat & reactions ----
+      case 'usage': {
+        return refreshUsage(true).then(() => send(ws, { t: 'system', text: usageReport(), ts: now(), usage: { gb: usage.gb, stopAt: STOP_GB } }));
+      }
       case 'chat': {
         if (!room) return;
         const text = String(msg.text || '').trim().slice(0, 500);
+        if (/^\/(data|usage)$/i.test(text)) return refreshUsage(true).then(() => send(ws, { t: 'system', text: usageReport(), ts: now() }));
         if (!text || now() - client.lastChat < 250) return;
         client.lastChat = now();
         const out = { t: 'chat', id: newId(6), user: { id: client.id, name: client.name, avatar: client.avatar }, text, ts: now() };
