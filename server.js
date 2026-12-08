@@ -142,18 +142,23 @@ function pushHistory(room, msg) { room.history.push(msg); if (room.history.lengt
 function system(room, text) { const m = { t: 'system', text, ts: now() }; pushHistory(room, m); broadcast(room, m); }
 const users = (room) => broadcast(room, { t: 'users', users: userList(room), hostId: room.hostId });
 
+async function sendJoined(client, room, resumed) {
+  const iceServers = await getIceServers();
+  if (client.room !== room) return false;
+  send(client.ws, {
+    t: 'joined', resumed, resume: client.secret, room: room.id, kind: room.kind, you: client.id, hostId: room.hostId, hostOnly: room.hostOnly,
+    url: room.url, state: room.state, users: userList(room), history: resumed ? [] : room.history, iceServers,
+    screens: [...room.screens.entries()].map(([from, streamId]) => ({ from, streamId })),
+  });
+  return true;
+}
+
 async function joinRoom(client, room) {
   client.room = room;
   room.clients.set(client.id, client);
   room.emptySince = null;
   if (!room.hostId && !client.callOnly) room.hostId = client.id;
-  const iceServers = await getIceServers();
-  if (client.room !== room) return;
-  send(client.ws, {
-    t: 'joined', room: room.id, kind: room.kind, you: client.id, hostId: room.hostId, hostOnly: room.hostOnly,
-    url: room.url, state: room.state, users: userList(room), history: room.history, iceServers,
-    screens: [...room.screens.entries()].map(([from, streamId]) => ({ from, streamId })),
-  });
+  if (!(await sendJoined(client, room, false))) return;
   if (!client.callOnly) system(room, `${client.name} joined the party`);
   const notice = usageNotice();
   if (notice && !client.callOnly) send(client.ws, { t: 'system', text: notice, ts: now() });
@@ -188,7 +193,7 @@ setInterval(() => {
 }, 60e3);
 
 // ---------------- HTTP ----------------
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.zip': 'application/zip', '.json': 'application/json' };
 function serveFile(res, file, status = 200) {
   fs.readFile(path.join(PUBLIC, file), (err, buf) => {
     if (err) { res.writeHead(404); return res.end('Not found'); }
@@ -248,7 +253,7 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ server, maxPayload: 64 * 1024 });
 
 wss.on('connection', (ws) => {
-  const client = { id: newId(10), ws, name: 'Guest', avatar: '🙂', room: null, lastChat: 0, inCall: false, callOnly: false };
+  let client = { id: newId(10), secret: newId(16), ws, name: 'Guest', avatar: '🙂', room: null, lastChat: 0, inCall: false, callOnly: false };
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
 
@@ -265,6 +270,19 @@ wss.on('connection', (ws) => {
 
     switch (msg.t) {
       case 'ping': return send(ws, { t: 'pong' });
+
+      // A browser whose internet dropped for a few seconds takes its old seat back,
+      // so the video call (which keeps flowing peer-to-peer) isn't torn down.
+      case 'resume': {
+        let found = null;
+        for (const r of rooms.values()) { const c = r.clients.get(String(msg.id)); if (c && c.secret === msg.secret) { found = c; break; } }
+        if (!found) return send(ws, { t: 'error', code: 'no_resume' });
+        clearTimeout(found.grace); found.grace = null;
+        if (found.ws && found.ws !== ws) { try { found.ws.terminate(); } catch {} }
+        if (client.room) leaveRoom(client);
+        client = found; client.ws = ws;
+        return sendJoined(client, client.room, true);
+      }
 
       case 'create': {
         if (room) leaveRoom(client);
@@ -371,7 +389,13 @@ wss.on('connection', (ws) => {
     }
   });
 
-  ws.on('close', () => leaveRoom(client));
+  ws.on('close', () => {
+    if (client.ws !== ws) return; // this seat was already taken over by a resumed connection
+    if (!client.room) return;
+    client.ws = null;
+    clearTimeout(client.grace);
+    client.grace = setTimeout(() => { if (!client.ws) leaveRoom(client); }, 25000); // 25 s to come back
+  });
 });
 
 function fmt(s) {

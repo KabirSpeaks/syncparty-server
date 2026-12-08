@@ -62,16 +62,33 @@
   function connect() {
     ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
     ws.onopen = () => {
-      send({ t: 'join', room: ROOM, name: profile.name, avatar: profile.avatar, callOnly: EMBED, owner: Q.get('owner') });
+      if (resume) send({ t: 'resume', id: resume.id, secret: resume.secret });
+      else send({ t: 'join', room: ROOM, name: profile.name, avatar: profile.avatar, callOnly: EMBED, owner: Q.get('owner') });
       clearInterval(connect.ping); connect.ping = setInterval(() => send({ t: 'ping' }), 20000);
     };
     ws.onmessage = (e) => { const m = JSON.parse(e.data); if (m.now) serverOffset = m.now - Date.now(); handle(m); };
-    ws.onclose = () => { clearInterval(connect.ping); sysMsg('Disconnected — reconnecting…'); teardownCall(true); setTimeout(connect, 2000); };
+    ws.onclose = () => {
+      clearInterval(connect.ping);
+      if (!downSince) { downSince = Date.now(); sysMsg('Internet hiccup — reconnecting… (the call keeps going)'); }
+      // Media flows directly/through the relay, so a short signalling drop doesn't end the call.
+      if (Date.now() - downSince > 25000 && inCall) { teardownCall(true); resume = null; }
+      setTimeout(connect, Math.min(5000, 1000 + (Date.now() - downSince) / 10));
+    };
   }
+  let resume = null, downSince = 0;
 
   function handle(m) {
     switch (m.t) {
       case 'joined':
+        if (downSince) sysMsg('Reconnected ✓');
+        downSince = 0;
+        resume = m.resume ? { id: m.you, secret: m.resume } : null;
+        if (m.resumed) { // same session restored: keep the call, player and chat as they are
+          hostId = m.hostId; hostOnly = m.hostOnly; iceServers = m.iceServers || iceServers;
+          setUsers(m.users); screens.clear(); (m.screens || []).forEach((s) => screens.set(s.from, s.streamId));
+          if (!EMBED && m.kind === 'web') applyState(m.state);
+          break;
+        }
         me = m.you; hostId = m.hostId; hostOnly = m.hostOnly; iceServers = m.iceServers || iceServers;
         $('roomName').textContent = 'Room ' + m.room;
         $('messages').innerHTML = '';
@@ -88,7 +105,9 @@
       case 'state': if (m.rejected) toast('Only the host can control playback'); applyState(m); break;
       case 'media': loadMedia(m.url, m.state); break;
       case 'hostOnly': hostOnly = m.on; $('hostOnly').checked = m.on; break;
-      case 'error': if (m.code === 'no_room') { document.body.innerHTML = '<p style="padding:40px;text-align:center">This room has closed. <a style="color:#a990ff" href="/new">Create a new one</a></p>'; ws.onclose = null; } break;
+      case 'error':
+        if (m.code === 'no_resume') { resume = null; if (inCall) teardownCall(true); send({ t: 'join', room: ROOM, name: profile.name, avatar: profile.avatar, callOnly: EMBED, owner: Q.get('owner') }); break; }
+        if (m.code === 'no_room') { document.body.innerHTML = '<p style="padding:40px;text-align:center">This room has closed. <a style="color:#a990ff" href="/new">Create a new one</a></p>'; ws.onclose = null; } break;
       case 'call-peers': m.peers.forEach((p) => addPeer(p.id)); break;
       case 'call-peer': addPeer(m.peer.id); break;
       case 'call-gone': removePeer(m.id); break;
@@ -284,7 +303,7 @@
 
   function setCallUI() {
     $('joinCall').hidden = inCall;
-    ['micBtn', 'camBtn', 'leaveCall', 'sizeBtn'].forEach((b) => ($(b).hidden = !inCall));
+    ['micBtn', 'camBtn', 'leaveCall', 'sizeBtn', 'audBtn'].forEach((b) => ($(b).hidden = !inCall));
   }
   async function joinCall() {
     if (inCall) return;
@@ -314,11 +333,17 @@
   function addPeer(id) {
     if (peers.has(id) || id === me) return;
     const pc = new RTCPeerConnection({ iceServers });
-    const peer = { pc, polite: me < id, makingOffer: false, ignoreOffer: false, streams: new Map(), screenSenders: [] };
+    const peer = { pc, polite: me < id, makingOffer: false, ignoreOffer: false, streams: new Map(), screenSenders: [],
+      level: 1, levelAt: Date.now(), up: 0, down: 0, tick: 0, bw: 0, remoteWeak: false, noVideoWanted: false, inQuality: 'good' };
     peers.set(id, peer);
     pc.onnegotiationneeded = async () => {
-      try { peer.makingOffer = true; await pc.setLocalDescription(); send({ t: 'rtc', to: id, data: { description: pc.localDescription } }); }
-      catch (e) { console.warn(e); } finally { peer.makingOffer = false; }
+      try {
+        peer.makingOffer = true;
+        const offer = await pc.createOffer();
+        if (pc.signalingState !== 'stable') return;
+        await pc.setLocalDescription({ type: 'offer', sdp: tuneSdp(offer.sdp) });
+        send({ t: 'rtc', to: id, data: { description: pc.localDescription } });
+      } catch (e) { console.warn(e); } finally { peer.makingOffer = false; }
     };
     pc.onicecandidate = (e) => e.candidate && send({ t: 'rtc', to: id, data: { candidate: e.candidate } });
     pc.ontrack = (e) => {
@@ -328,42 +353,134 @@
       renderTile(id); refreshScreen();
     };
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed') { pc.restartIce(); console.warn('[SyncParty] connection to', id, 'failed'); }
+      const cs = pc.connectionState;
+      if (cs === 'failed') { pc.restartIce(); console.warn('[SyncParty] connection to', id, 'failed — retrying'); }
+      if (cs === 'disconnected') { // brief network drop: try to heal quickly instead of waiting for 'failed'
+        clearTimeout(peer.healT); peer.healT = setTimeout(() => { if (pc.connectionState === 'disconnected') pc.restartIce(); }, 2500);
+      }
+      if (cs === 'connected') { tune(peer); if (audioOnly) send({ t: 'rtc', to: id, data: { note: { noVideo: true } } }); }
       renderTile(id);
     };
     peer.startedAt = Date.now();
     setTimeout(() => renderTile(id), 15000);
-    if (localStream) localStream.getTracks().forEach((t) => capBitrate(pc.addTrack(t, localStream), false));
-    if (screenStream) peer.screenSenders = screenStream.getTracks().map((t) => capBitrate(pc.addTrack(t, screenStream), true));
+    if (localStream) localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+    if (screenStream) peer.screenSenders = screenStream.getTracks().map((t) => pc.addTrack(t, screenStream));
+    setTimeout(() => tune(peer), 500);
     renderTile(id);
   }
-  // Small circles don't need HD: keeps relay data low (well inside the free TURN allowance)
-  function capBitrate(sender, isScreen) {
-    if (!sender || !sender.track || sender.track.kind !== 'video') return sender;
-    const max = isScreen ? QUALITY[qIdx].bps : 350000; // WebRTC also lowers it automatically on slow networks
-    const apply = () => {
-      try {
-        const p = sender.getParameters();
-        if (!p.encodings || !p.encodings.length) p.encodings = [{}];
-        p.encodings[0].maxBitrate = max;
-        p.encodings[0].maxFramerate = isScreen ? 30 : 24;
-        if (isScreen) { p.degradationPreference = 'balanced'; p.encodings[0].priority = 'high'; p.encodings[0].networkPriority = 'high'; }
-        sender.setParameters(p).catch(() => {});
-      } catch {}
-    };
-    apply(); setTimeout(apply, 3000);
-    return sender;
+  // ---------------- slow-internet adaptation ----------------
+  // Each connection is measured every 3 s (available bandwidth, packet loss, delay). Camera quality
+  // steps down on a weak line and back up when it recovers; on a very weak line the camera pauses
+  // and VOICE keeps going. Audio always gets priority and loss protection.
+  const LEVELS = [
+    { name: 'great', bars: '▂▄▆█', cls: 'g', cam: { maxBitrate: 350000, maxFramerate: 24, scale: 1 } },
+    { name: 'good', bars: '▂▄▆', cls: 'g', cam: { maxBitrate: 180000, maxFramerate: 15, scale: 1.5 } },
+    { name: 'weak', bars: '▂▄', cls: 'y', cam: { maxBitrate: 80000, maxFramerate: 10, scale: 2.5 } },
+    { name: 'very weak', bars: '▂', cls: 'r', cam: { off: true } },
+  ];
+  let audioOnly = store.get('audioOnly', false);
+  function tuneSdp(sdp) { // Opus voice: in-band FEC (recovers lost packets), DTX (silence costs ~nothing)
+    const m = sdp.match(/a=rtpmap:(\d+) opus\/48000/i);
+    if (!m) return sdp;
+    const re = new RegExp('a=fmtp:' + m[1] + ' ([^\\r\\n]*)');
+    return sdp.replace(re, (all, params) => {
+      let p = params;
+      for (const kv of ['useinbandfec=1', 'usedtx=1', 'maxaveragebitrate=32000']) if (!p.includes(kv.split('=')[0] + '=')) p += ';' + kv;
+      return 'a=fmtp:' + m[1] + ' ' + p;
+    });
   }
-  async function onSignal(from, { description, candidate }) {
+  function tune(peer) {
+    const lvl = LEVELS[peer.level];
+    for (const snd of peer.pc.getSenders()) {
+      const t = snd.track; if (!t) continue;
+      let p; try { p = snd.getParameters(); } catch { continue; }
+      if (!p.encodings || !p.encodings.length) continue; // not negotiated yet; retried later
+      const e = p.encodings[0];
+      if (t.kind === 'audio') {
+        e.maxBitrate = peer.level >= 2 ? 24000 : 40000; e.priority = 'high'; e.networkPriority = 'high';
+      } else if (peer.screenSenders.includes(snd)) {
+        let max = QUALITY[qIdx].bps;
+        if (peer.bw) max = Math.max(250000, Math.min(max, peer.bw * 0.8 - (lvl.cam.maxBitrate || 0)));
+        e.maxBitrate = Math.round(max); e.maxFramerate = peer.level >= 2 ? 15 : 30; e.active = true;
+        e.priority = 'medium'; e.networkPriority = 'medium'; p.degradationPreference = 'balanced';
+      } else {
+        const off = !!lvl.cam.off || audioOnly || peer.noVideoWanted;
+        e.active = !off;
+        if (!off) { e.maxBitrate = lvl.cam.maxBitrate; e.maxFramerate = lvl.cam.maxFramerate; e.scaleResolutionDownBy = lvl.cam.scale; }
+        e.priority = 'low'; e.networkPriority = 'low'; p.degradationPreference = 'balanced';
+      }
+      snd.setParameters(p).catch(() => {});
+    }
+  }
+  function setLevel(id, peer, lvl) {
+    const was = peer.level;
+    if (lvl === was) return;
+    peer.level = lvl; peer.levelAt = Date.now(); peer.up = peer.down = 0;
+    tune(peer);
+    if ((lvl === 3) !== (was === 3)) send({ t: 'rtc', to: id, data: { note: { weak: lvl === 3 } } });
+    if (lvl === 3) toast('Weak internet — video paused, voice continues');
+    else if (was === 3) toast('Internet better — video back on');
+    renderTile(id); renderTile(me);
+  }
+  setInterval(async () => {
+    for (const [id, peer] of peers) {
+      if (peer.pc.connectionState !== 'connected') continue;
+      let stats; try { stats = await peer.pc.getStats(); } catch { continue; }
+      let bw = 0, rtt = 0, loss = 0, inFps = null, inLoss = 0;
+      stats.forEach((r) => {
+        if (r.type === 'candidate-pair' && r.nominated && r.state === 'succeeded') {
+          if (r.availableOutgoingBitrate) bw = r.availableOutgoingBitrate;
+          if (r.currentRoundTripTime) rtt = r.currentRoundTripTime;
+        }
+        if (r.type === 'remote-inbound-rtp' && typeof r.fractionLost === 'number') loss = Math.max(loss, r.fractionLost);
+        if (r.type === 'inbound-rtp' && r.kind === 'video') {
+          inFps = r.framesPerSecond || 0;
+          const pl = r.packetsLost || 0, pr = r.packetsReceived || 0, d = pl - (peer.lastPL || 0), dr = pr - (peer.lastPR || 0);
+          peer.lastPL = pl; peer.lastPR = pr; if (d + dr > 0) inLoss = d / (d + dr);
+        }
+      });
+      peer.bw = bw;
+      let target = 0;
+      if ((bw && bw < 130000) || loss > 0.2 || rtt > 1.5) target = 3;
+      else if ((bw && bw < 260000) || loss > 0.08 || rtt > 0.8) target = 2;
+      else if ((bw && bw < 550000) || loss > 0.03 || rtt > 0.4) target = 1;
+      if (target > peer.level) { peer.down++; peer.up = 0; if (peer.down >= 2) setLevel(id, peer, target); } // drop fast
+      else if (target < peer.level) { peer.up++; peer.down = 0; if (peer.up >= 4) setLevel(id, peer, peer.level - 1); } // recover slowly
+      else peer.up = peer.down = 0;
+      // with the camera paused there's little traffic to measure, so try video again every 30 s
+      if (peer.level === 3 && Date.now() - peer.levelAt > 30000) setLevel(id, peer, 2);
+      peer.inQuality = inLoss > 0.1 ? 'bad' : inLoss > 0.03 ? 'ok' : 'good';
+      if (++peer.tick % 5 === 0) tune(peer);
+      renderTile(id);
+    }
+    if (peers.size) renderTile(me);
+  }, 3000);
+  function setAudioOnly(on) {
+    audioOnly = on; store.set('audioOnly', on);
+    for (const [id, peer] of peers) { tune(peer); send({ t: 'rtc', to: id, data: { note: { noVideo: on } } }); }
+    for (const b of ['audBtn', 'eAud']) { $(b).classList.toggle('on', on); $(b).title = on ? 'Audio-only is ON (saves data on slow internet). Click to turn video back on.' : 'Audio only — best for very slow internet'; }
+    toast(on ? 'Audio-only: video off both ways, voice stays clear' : 'Video back on');
+    renderTile(me); for (const id of peers.keys()) renderTile(id);
+  }
+  async function onSignal(from, { description, candidate, note }) {
     if (!peers.has(from)) addPeer(from);
     const peer = peers.get(from), pc = peer.pc;
+    if (note) {
+      if ('weak' in note) peer.remoteWeak = !!note.weak;
+      if ('noVideo' in note) { peer.noVideoWanted = !!note.noVideo; tune(peer); }
+      renderTile(from); return;
+    }
     try {
       if (description) {
         const collision = description.type === 'offer' && (peer.makingOffer || pc.signalingState !== 'stable');
         peer.ignoreOffer = !peer.polite && collision;
         if (peer.ignoreOffer) return;
         await pc.setRemoteDescription(description);
-        if (description.type === 'offer') { await pc.setLocalDescription(); send({ t: 'rtc', to: from, data: { description: pc.localDescription } }); }
+        if (description.type === 'offer') {
+          const ans = await pc.createAnswer();
+          await pc.setLocalDescription({ type: 'answer', sdp: tuneSdp(ans.sdp) });
+          send({ t: 'rtc', to: from, data: { description: pc.localDescription } });
+        }
       } else if (candidate) {
         try { await pc.addIceCandidate(candidate); } catch (e) { if (!peer.ignoreOffer) throw e; }
       }
@@ -424,7 +541,7 @@
     let t = document.querySelector(`.tile[data-id="${id}"]`);
     if (!t) {
       t = document.createElement('div'); t.className = 'tile' + (id === me ? ' self' : ''); t.dataset.id = id;
-      t.innerHTML = '<div class="circ"><video autoplay playsinline></video><div class="ph"></div><div class="st"></div><div class="muted"></div></div><div class="nm"></div>';
+      t.innerHTML = '<div class="circ"><video autoplay playsinline></video><div class="ph"></div><div class="st"></div><div class="muted"></div></div><div class="sig"></div><div class="nm"></div>';
       if (id === me) $('tiles').prepend(t); else $('tiles').appendChild(t);
       makeDraggable(t); place(t); postSize();
     }
@@ -435,7 +552,9 @@
     v.muted = id === me;
     if (id !== me) v.volume = callVol / 100;
     const media = id === me ? { mic: micOn, cam: camOn } : (peerMedia.get(id) || { mic: true, cam: true });
-    const hasVideo = stream && stream.getVideoTracks().some((tr) => tr.readyState === 'live') && media.cam !== false;
+    const peerX = peers.get(id);
+    const videoPaused = id === me ? audioOnly : !!(peerX && (peerX.remoteWeak || audioOnly || peerX.noVideoWanted));
+    const hasVideo = stream && stream.getVideoTracks().some((tr) => tr.readyState === 'live') && media.cam !== false && !videoPaused;
     t.querySelector('.ph').hidden = !!hasVideo;
     t.querySelector('.ph').textContent = u.avatar || (id === me ? profile.avatar : '🙂');
     t.querySelector('.nm').textContent = id === me ? 'You' : (u.name || 'Guest');
@@ -448,8 +567,16 @@
       if (cs === 'failed' || (cs !== 'connected' && Date.now() - peer.startedAt > 15000)) st = "Can't connect";
       else if (cs !== 'connected') st = 'Connecting…';
     }
+    if (!st && peer && peer.remoteWeak) st = 'Weak internet · voice only';
     t.querySelector('.st').textContent = st;
     t.classList.toggle('bad', st === "Can't connect");
+    // signal bars: for a friend = that connection; for you = your worst connection
+    const sig = t.querySelector('.sig');
+    let lvlIdx = null;
+    if (peer && peer.pc.connectionState === 'connected') lvlIdx = Math.max(peer.level, peer.inQuality === 'bad' ? 2 : peer.inQuality === 'ok' ? 1 : 0);
+    if (id === me && peers.size) lvlIdx = Math.max(...[...peers.values()].map((p) => p.level));
+    if (lvlIdx === null) { sig.textContent = ''; sig.className = 'sig'; }
+    else { const L = LEVELS[lvlIdx]; sig.textContent = L.bars; sig.className = 'sig ' + L.cls; sig.title = 'Connection: ' + L.name; }
   }
 
   let audioCtx;
@@ -473,7 +600,7 @@
       try {
         const s = await navigator.mediaDevices.getUserMedia(kind === 'audio' ? { audio: true } : { video: { width: 480, height: 480 } });
         track = s.getTracks()[0]; localStream.addTrack(track);
-        for (const p of peers.values()) capBitrate(p.pc.addTrack(track, localStream), false);
+        for (const p of peers.values()) { p.pc.addTrack(track, localStream); setTimeout(() => tune(p), 1500); }
       } catch { toast(`Couldn't access your ${kind === 'audio' ? 'microphone' : 'camera'}`); return; }
     }
     if (track) track.enabled = on;
@@ -481,6 +608,8 @@
   async function toggleMic() { await setTrackKind('audio', !micOn); micOn = !!localStream && localStream.getAudioTracks().some((t) => t.enabled); afterToggle(); }
   async function toggleCam() { await setTrackKind('video', !camOn); camOn = !!localStream && localStream.getVideoTracks().some((t) => t.enabled); afterToggle(); }
   $('joinCall').onclick = joinCall;
+  $('audBtn').onclick = $('eAud').onclick = () => setAudioOnly(!audioOnly);
+  if (audioOnly) setTimeout(() => setAudioOnly(true), 0);
   $('leaveCall').onclick = () => { send({ t: 'call-leave' }); teardownCall(); };
   $('micBtn').onclick = $('eMic').onclick = toggleMic;
   $('camBtn').onclick = $('eCam').onclick = toggleCam;
@@ -506,7 +635,7 @@
     if (vt) vt.contentHint = 'motion'; // smooth movie playback rather than crisp text
     send({ t: 'screen', on: true, streamId: s.id });
     screens.set(me, s.id);
-    for (const p of peers.values()) p.screenSenders = s.getTracks().map((t) => capBitrate(p.pc.addTrack(t, s), true));
+    for (const p of peers.values()) { p.screenSenders = s.getTracks().map((t) => p.pc.addTrack(t, s)); setTimeout(() => tune(p), 1500); }
     if (vt) vt.onended = () => stopScreen();
     if (player && player.isPlaying()) player.pause();
     if (!s.getAudioTracks().length) toast('Tip: pick a Chrome tab and tick "Share tab audio" so others hear it');
@@ -571,7 +700,7 @@
   function applyQuality() {
     $('qualBtn').textContent = QUALITY[qIdx].label;
     $('qualBtn').title = `Screen-share quality: ${QUALITY[qIdx].label} (${QUALITY[qIdx].gbh}). Click to change.`;
-    for (const p of peers.values()) p.screenSenders.forEach((snd) => capBitrate(snd, true));
+    for (const p of peers.values()) tune(p);
     if (screenStream) { const vt = screenStream.getVideoTracks()[0]; if (vt) vt.applyConstraints({ height: { ideal: QUALITY[qIdx].h }, frameRate: { ideal: 30 } }).catch(() => {}); }
   }
   $('qualBtn').onclick = () => {
