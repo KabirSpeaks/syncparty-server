@@ -153,6 +153,7 @@
     b.onclick = () => send({ t: 'react', emoji: em });
     $('emojiBar').appendChild(b);
   });
+  FX.stickerPicker($('emojiBar'), (id) => send({ t: 'react', emoji: 'st:' + id }), 'left');
 
   // ---------------- volumes ----------------
   function applyMovieVol() {

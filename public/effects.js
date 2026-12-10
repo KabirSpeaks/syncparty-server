@@ -187,14 +187,50 @@
     tag(layer, x, H * 0.85, who);
   }
 
+
+  // ---- chibi stickers: pop in with a bounce, wobble, then float away ----
+  const STICKERS = [['biryani', 'Kolkata biryani'], ['phuchka', 'Phuchka'], ['chai', 'Chai time'], ['beach', 'Beach day'], ['temple', 'Temple visit'], ['bus', 'Bus buddies'], ['train', 'Train journey'], ['classroom', 'Class time'], ['college', 'College days'], ['library', 'Library date'], ['rain', 'Rainy day'], ['kolkata', 'Howrah Bridge'], ['puja', 'Durga Puja'], ['snow', 'Winter walk']];
+  function stickerPop(layer, id, who, xr) {
+    const { W, H } = dims(layer);
+    const size = Math.max(120, Math.min(230, W * 0.22)), x = W * (0.2 + xr * 0.6), y = H * 0.62;
+    const img = document.createElement('img');
+    img.src = (window.SyncPartyFX.stickerBase || '/stickers/') + id.replace(/[^a-z0-9]/gi, '') + '.png';
+    img.style.cssText = `position:absolute;left:0;top:0;width:${size}px;height:${size}px;pointer-events:none;user-select:none;will-change:transform,opacity;filter:drop-shadow(0 6px 10px rgba(0,0,0,.5))`;
+    layer.appendChild(img);
+    anim(img, [
+      { transform: T(x, y + 40, -10, 0), opacity: 0 }, { transform: T(x, y - 10, 6, 1.25), opacity: 1, offset: 0.14 },
+      { transform: T(x, y, -4, 0.95), offset: 0.24 }, { transform: T(x, y, 3, 1.05), offset: 0.34 },
+      { transform: T(x, y - 4, -2, 1), opacity: 1, offset: 0.8 }, { transform: T(x, y - 90, 0, 0.9), opacity: 0 },
+    ], { duration: 3600, easing: 'ease-out' });
+    tag(layer, x, y + size * 0.55, who);
+  }
+  // Sticker picker: appends a 🧸 button to `container`; click opens a grid; onPick(id) is called.
+  function stickerPicker(container, onPick, align) {
+    const wrap = document.createElement('span'); wrap.style.cssText = 'position:relative;display:inline-block';
+    const btn = document.createElement('button'); btn.textContent = '🧸'; btn.title = 'Chibi stickers'; btn.className = 'fx';
+    const panel = document.createElement('div');
+    panel.style.cssText = `display:none;position:absolute;bottom:130%;${align === 'right' ? 'right:0' : 'left:50%;transform:translateX(-50%)'};width:292px;padding:8px;gap:6px;grid-template-columns:repeat(4,1fr);background:#14141cf2;border:1px solid #ffffff24;border-radius:14px;box-shadow:0 12px 32px #000a;z-index:10`;
+    STICKERS.forEach(([id, name]) => {
+      const b = document.createElement('button'); b.title = name; b.style.cssText = 'padding:2px;background:#ffffff0d;border-radius:10px;line-height:0';
+      const im = document.createElement('img'); im.src = (window.SyncPartyFX.stickerBase || '/stickers/') + id + '.png'; im.style.cssText = 'width:100%;height:auto;pointer-events:none';
+      b.appendChild(im); b.onclick = (e) => { e.stopPropagation(); onPick(id); panel.style.display = 'none'; };
+      panel.appendChild(b);
+    });
+    btn.onclick = (e) => { e.stopPropagation(); panel.style.display = panel.style.display === 'grid' ? 'none' : 'grid'; };
+    wrap.append(btn, panel); container.appendChild(wrap);
+    document.addEventListener('click', () => (panel.style.display = 'none'));
+  }
+
   const SPECIAL = { '🍿': popcorn, '❤️': hearts, '👍': thumbs, '😴': sleep, '🥟': momo, '🍣': sushi, '☕': chai };
 
   window.SyncPartyFX = {
     list: ['🍿', '😴', '❤️', '👍', '🥟', '🍣', '☕', '😂', '🔥', '😮', '👏', '🎉'],
     names: { '🍿': 'Popcorn burst', '😴': 'Sleepy', '❤️': 'Hearts', '👍': 'Thumbs up', '🥟': 'Momo rain', '🍣': 'Sushi train', '☕': 'Chai break' },
+    stickerBase: '/stickers/', stickerPicker,
     play(layer, emoji, who, xr) {
       if (!layer || layer.childElementCount > MAX_NODES) return;
       xr = typeof xr === 'number' ? xr : Math.random();
+      if (typeof emoji === 'string' && emoji.startsWith('st:')) { try { stickerPop(layer, emoji.slice(3), who, xr); } catch (e) { console.warn('fx', e); } return; }
       try { (SPECIAL[emoji] ? SPECIAL[emoji](layer, who, xr) : basic(layer, emoji, who, xr)); } catch (e) { console.warn('fx', e); }
     },
   };

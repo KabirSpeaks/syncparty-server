@@ -228,6 +228,8 @@ const server = http.createServer((req, res) => {
   let m = p.match(/^\/r\/(\w{4,32})$/);
   if (m) return rooms.has(m[1]) ? serveFile(res, 'room.html') :
     (res.writeHead(404, { 'content-type': 'text/html; charset=utf-8' }), res.end(page('Room not found', `<div class="logo">🛋️</div><h1>Room not found</h1><p>This room has closed.</p><a class="btn" href="/new">Create a new room</a>`)));
+  m = p.match(/^\/stickers\/([a-z0-9]+\.png)$/);
+  if (m) return serveFile(res, 'stickers/' + m[1]);
   m = p.match(/^\/static\/([\w.-]+)$/);
   if (m) return serveFile(res, m[1]);
 
@@ -352,7 +354,7 @@ wss.on('connection', (ws) => {
       case 'react': {
         if (!room || now() - (client.lastReact || 0) < 200) return;
         client.lastReact = now();
-        const emoji = String(msg.emoji || '').slice(0, 8);
+        const emoji = String(msg.emoji || '').slice(0, 20);
         if (emoji) broadcast(room, { t: 'react', emoji, x: Math.random(), user: { id: client.id, name: client.name } });
         return;
       }
