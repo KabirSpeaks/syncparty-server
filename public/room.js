@@ -8,7 +8,7 @@
   const AVATARS = ['🍿', '😎', '🐱', '🐶', '🦊', '🐼', '🐸', '🦄', '👻', '🤖', '👽', '🐵', '🐯', '🐨', '🌸', '⭐'];
   const SIZES = [90, 130, 180];
   const QUALITY = [ // screen-share levels: lower = less Cloudflare relay data
-    { label: 'HD', bps: 8000000, h: 1080, gbh: '≈3.5 GB/hour' },
+    { label: 'HD', bps: 10000000, h: 1080, gbh: '≈3.5 GB/hour' },
     { label: 'SD', bps: 3000000, h: 720, gbh: '≈1.3 GB/hour' },
     { label: 'Saver', bps: 1200000, h: 480, gbh: '≈0.5 GB/hour' },
   ];
@@ -311,7 +311,7 @@
     localStream = new MediaStream();
     renderTile(me);
     try {
-      const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: { width: 480, height: 480 } });
+      const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
       s.getTracks().forEach((t) => localStream.addTrack(t)); micOn = camOn = true;
     } catch {
       try { const s = await navigator.mediaDevices.getUserMedia({ audio: true }); s.getTracks().forEach((t) => localStream.addTrack(t)); micOn = true; }
@@ -373,19 +373,24 @@
   // steps down on a weak line and back up when it recovers; on a very weak line the camera pauses
   // and VOICE keeps going. Audio always gets priority and loss protection.
   const LEVELS = [
-    { name: 'great', bars: '▂▄▆█', cls: 'g', cam: { maxBitrate: 350000, maxFramerate: 24, scale: 1 } },
-    { name: 'good', bars: '▂▄▆', cls: 'g', cam: { maxBitrate: 180000, maxFramerate: 15, scale: 1.5 } },
-    { name: 'weak', bars: '▂▄', cls: 'y', cam: { maxBitrate: 80000, maxFramerate: 10, scale: 2.5 } },
+    { name: 'great', bars: '▂▄▆█', cls: 'g', cam: { maxBitrate: 1500000, maxFramerate: 30, scale: 1 } },
+    { name: 'good', bars: '▂▄▆', cls: 'g', cam: { maxBitrate: 500000, maxFramerate: 24, scale: 1.5 } },
+    { name: 'weak', bars: '▂▄', cls: 'y', cam: { maxBitrate: 160000, maxFramerate: 15, scale: 2.5 } },
     { name: 'very weak', bars: '▂', cls: 'r', cam: { off: true } },
   ];
   let audioOnly = store.get('audioOnly', false);
   function tuneSdp(sdp) { // Opus voice: in-band FEC (recovers lost packets), DTX (silence costs ~nothing)
+    sdp = sdp.replace(/a=rtpmap:(\d+) (VP8|VP9|H264|AV1)\/90000\r?\n/gi, (all, pt) => { // faster ramp-up on fast lines
+      const has = new RegExp('a=fmtp:' + pt + ' ').test(sdp);
+      return has ? all : all + 'a=fmtp:' + pt + ' x-google-start-bitrate=2500;x-google-min-bitrate=600\r\n';
+    });
+    sdp = sdp.replace(/a=fmtp:(\d+) ([^\r\n]*)/g, (all, pt, pr) => (new RegExp('a=rtpmap:' + pt + ' (VP8|VP9|H264|AV1)/90000').test(sdp) && !/x-google/.test(pr) && !/apt=/.test(pr) ? all + ';x-google-start-bitrate=2500;x-google-min-bitrate=600' : all));
     const m = sdp.match(/a=rtpmap:(\d+) opus\/48000/i);
     if (!m) return sdp;
     const re = new RegExp('a=fmtp:' + m[1] + ' ([^\\r\\n]*)');
     return sdp.replace(re, (all, params) => {
       let p = params;
-      for (const kv of ['useinbandfec=1', 'usedtx=1', 'maxaveragebitrate=32000']) if (!p.includes(kv.split('=')[0] + '=')) p += ';' + kv;
+      for (const kv of ['useinbandfec=1', 'usedtx=1', 'maxaveragebitrate=128000', 'stereo=1', 'sprop-stereo=1']) if (!p.includes(kv.split('=')[0] + '=')) p += ';' + kv;
       return 'a=fmtp:' + m[1] + ' ' + p;
     });
   }
@@ -397,12 +402,13 @@
       if (!p.encodings || !p.encodings.length) continue; // not negotiated yet; retried later
       const e = p.encodings[0];
       if (t.kind === 'audio') {
-        e.maxBitrate = peer.level >= 2 ? 24000 : 40000; e.priority = 'high'; e.networkPriority = 'high';
+        if (peer.screenSenders.includes(snd)) { e.maxBitrate = peer.level >= 2 ? 64000 : 160000; } else { e.maxBitrate = peer.level >= 2 ? 24000 : 48000; }
+        e.priority = 'high'; e.networkPriority = 'high';
       } else if (peer.screenSenders.includes(snd)) {
         let max = QUALITY[qIdx].bps;
         if (peer.bw) max = Math.max(250000, Math.min(max, peer.bw * 0.8 - (lvl.cam.maxBitrate || 0)));
         e.maxBitrate = Math.round(max); e.maxFramerate = peer.level >= 2 ? 15 : 30; e.active = true;
-        e.priority = 'medium'; e.networkPriority = 'medium'; p.degradationPreference = 'balanced';
+        e.priority = 'high'; e.networkPriority = 'high'; p.degradationPreference = 'maintain-framerate';
       } else {
         const off = !!lvl.cam.off || audioOnly || peer.noVideoWanted;
         e.active = !off;
@@ -443,9 +449,9 @@
       let target = 0;
       if ((bw && bw < 130000) || loss > 0.2 || rtt > 1.5) target = 3;
       else if ((bw && bw < 260000) || loss > 0.08 || rtt > 0.8) target = 2;
-      else if ((bw && bw < 550000) || loss > 0.03 || rtt > 0.4) target = 1;
+      else if ((bw && bw < 1600000) || loss > 0.03 || rtt > 0.4) target = 1;
       if (target > peer.level) { peer.down++; peer.up = 0; if (peer.down >= 2) setLevel(id, peer, target); } // drop fast
-      else if (target < peer.level) { peer.up++; peer.down = 0; if (peer.up >= 4) setLevel(id, peer, peer.level - 1); } // recover slowly
+      else if (target < peer.level) { peer.up++; peer.down = 0; if (peer.up >= 3) setLevel(id, peer, peer.level - 1); } // recover slowly
       else peer.up = peer.down = 0;
       // with the camera paused there's little traffic to measure, so try video again every 30 s
       if (peer.level === 3 && Date.now() - peer.levelAt > 30000) setLevel(id, peer, 2);
@@ -598,7 +604,7 @@
     let track = localStream.getTracks().find((t) => t.kind === kind);
     if (on && !track) {
       try {
-        const s = await navigator.mediaDevices.getUserMedia(kind === 'audio' ? { audio: true } : { video: { width: 480, height: 480 } });
+        const s = await navigator.mediaDevices.getUserMedia(kind === 'audio' ? { audio: true } : { video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } });
         track = s.getTracks()[0]; localStream.addTrack(track);
         for (const p of peers.values()) { p.pc.addTrack(track, localStream); setTimeout(() => tune(p), 1500); }
       } catch { toast(`Couldn't access your ${kind === 'audio' ? 'microphone' : 'camera'}`); return; }
