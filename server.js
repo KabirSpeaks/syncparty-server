@@ -228,6 +228,7 @@ const server = http.createServer((req, res) => {
   let m = p.match(/^\/r\/(\w{4,32})$/);
   if (m) return rooms.has(m[1]) ? serveFile(res, 'room.html') :
     (res.writeHead(404, { 'content-type': 'text/html; charset=utf-8' }), res.end(page('Room not found', `<div class="logo">🛋️</div><h1>Room not found</h1><p>This room has closed.</p><a class="btn" href="/new">Create a new room</a>`)));
+  if (p === '/version.json' || p === '/SyncParty.zip') return serveFile(res, p.slice(1));
   m = p.match(/^\/stickers\/([a-z0-9]+\.png)$/);
   if (m) return serveFile(res, 'stickers/' + m[1]);
   m = p.match(/^\/static\/([\w.-]+)$/);
